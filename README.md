@@ -107,6 +107,17 @@ Add this configuration to your Claude Desktop config file:
 - `scan_tv_show` - **NEW v1.2.0** - Scan specific TV show directory only (fast, targeted)
 - `get_episode_details` - **NEW v1.2.0** - Get detailed episode information with file paths
 
+### Delete Tools (v1.4.0)
+- `delete_movie`, `delete_episode`, `delete_season` - remove an item from the library and the disk, with two confirmations:
+  1. `confirm=false` (default) returns a preview: what moves, size, library entries. The assistant shows it and asks you.
+  2. `confirm=true` starts the add-on `script.safe-delete` on the box, which shows a **Yes/No dialog on the TV**
+     (default *Keep*, closes after 60 s). Only *Delete* on the remote goes ahead.
+- Files are moved to `Media/_todelete` on the same disk (a rename) and the library entries are removed; emptying
+  `_todelete` stays a manual step. A whole folder moves when it holds only that item; otherwise the video and its
+  sidecar files (subtitles, nfo, artwork) move.
+- Needs the add-on installed and enabled on the box (source: `kodi-mediacenter/services/safe-delete/`) and the Kodi
+  user able to rename media folders (group write).
+
 All tools support the `use_socks5` parameter for remote access.
 
 ## SOCKS5 Proxy Setup

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.0] - 2026-12-26
+
+### Added
+- `delete_movie`, `delete_episode`, `delete_season`: preview first, then a Yes/No dialog on the TV
+  (add-on `script.safe-delete` on the box) before files move to `Media/_todelete` and the library entries go.
+
 ## [1.0.0] - 2025-06-30
 
 ### Added

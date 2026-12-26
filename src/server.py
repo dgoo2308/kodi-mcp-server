@@ -344,6 +344,30 @@ class KodiAPI:
         await self._make_request("VideoLibrary.SetEpisodeDetails", params, use_socks5)
         return True
     
+    async def safe_delete(self, kind: str, item_id: int, action: str, season: Optional[int] = None,
+                          timeout: float = 15.0, use_socks5: bool = False) -> Optional[Dict[str, Any]]:
+        """Run the script.safe-delete add-on on the box and wait for its result.
+
+        action "preview" only reports what would move; "delete" shows a Yes/No
+        dialog on the TV and waits for the answer there.
+        """
+        import asyncio, uuid
+        token = uuid.uuid4().hex[:12]
+        params = [f"kind={kind}", f"id={item_id}", f"action={action}", f"token={token}"]
+        if season is not None:
+            params.append(f"season={season}")
+        await self._make_request("Addons.ExecuteAddon",
+                                 {"addonid": "script.safe-delete", "params": params, "wait": False}, use_socks5)
+        label = f"Window(Home).Property(safedelete.{token})"
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            await asyncio.sleep(0.5)
+            value = (await self._make_request("XBMC.GetInfoLabels", {"labels": [label]}, use_socks5)).get(label)
+            if value:
+                return json.loads(value)
+        return None
+
     async def set_movie_playcount(self, movie_id: int, playcount: int, use_socks5: bool = False) -> bool:
         """Set the playcount for a movie (0 = unwatched, 1+ = watched)."""
         params = {
@@ -624,6 +648,49 @@ async def handle_list_tools() -> List[Tool]:
             }
         ),
         Tool(
+            name="delete_movie",
+            description="Delete a movie from the Kodi library and disk. Two confirmations: call with confirm=false first and show the user the preview (files, size); only call with confirm=true after the user says yes. Kodi then shows a Yes/No dialog on the TV, answered with the remote. Files are moved to Media/_todelete (emptied by hand later), the library entry is removed.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Movie title"},
+                    "year": {"type": "integer", "description": "Release year (for disambiguation)"},
+                    "confirm": {"type": "boolean", "description": "false (default): only show what would be deleted. true: start the deletion; only after the user explicitly confirmed the preview. Kodi then asks a second time on the TV screen.", "default": False},
+                    "use_socks5": {"type": "boolean", "description": "Use SOCKS5 proxy for this request (default: false)", "default": False}
+                },
+                "required": ["title"]
+            }
+        ),
+        Tool(
+            name="delete_episode",
+            description="Delete one TV episode from the Kodi library and disk. Same two-step confirmation as delete_movie (preview first, then confirm=true after the user agrees, then Yes on the TV).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "show_title": {"type": "string", "description": "TV show title"},
+                    "season": {"type": "integer", "description": "Season number"},
+                    "episode": {"type": "integer", "description": "Episode number"},
+                    "confirm": {"type": "boolean", "description": "false (default): only show what would be deleted. true: start the deletion; only after the user explicitly confirmed the preview. Kodi then asks a second time on the TV screen.", "default": False},
+                    "use_socks5": {"type": "boolean", "description": "Use SOCKS5 proxy for this request (default: false)", "default": False}
+                },
+                "required": ["show_title", "season", "episode"]
+            }
+        ),
+        Tool(
+            name="delete_season",
+            description="Delete a whole TV season from the Kodi library and disk. Same two-step confirmation as delete_movie (preview first, then confirm=true after the user agrees, then Yes on the TV).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "show_title": {"type": "string", "description": "TV show title"},
+                    "season": {"type": "integer", "description": "Season number"},
+                    "confirm": {"type": "boolean", "description": "false (default): only show what would be deleted. true: start the deletion; only after the user explicitly confirmed the preview. Kodi then asks a second time on the TV screen.", "default": False},
+                    "use_socks5": {"type": "boolean", "description": "Use SOCKS5 proxy for this request (default: false)", "default": False}
+                },
+                "required": ["show_title", "season"]
+            }
+        ),
+        Tool(
             name="set_movie_watch_status",
             description="Mark a movie as watched or unwatched",
             inputSchema={
@@ -708,6 +775,8 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
             return await set_watch_status_tool(arguments)
         elif name == "set_movie_watch_status":
             return await set_movie_watch_status_tool(arguments)
+        elif name in ("delete_movie", "delete_episode", "delete_season"):
+            return await delete_tool(name, arguments)
         else:
             raise ValueError(f"Unknown tool: {name}")
             
@@ -1558,6 +1627,75 @@ async def set_movie_watch_status_tool(arguments: Dict[str, Any]) -> List[TextCon
         return [TextContent(type="text", text=f"Error setting movie watch status: {str(e)}")]
 
 
+def _pick_one(items, wanted: str, title_of, year_of=None, year=None):
+    """Exact title matches win over fuzzy ones; returns (match, candidates)."""
+    pool = [i for i in items if year is None or year_of is None or year_of(i) == year]
+    exact = [i for i in pool if title_of(i).lower() == wanted.lower()]
+    found = exact or [i for i in pool if fuzzy_match(wanted, title_of(i))]
+    return (found[0] if len(found) == 1 else None), found
+
+
+def _format_safe_delete(r: Optional[Dict[str, Any]], waited_for_tv: bool) -> str:
+    if r is None:
+        return ("No answer from the safe-delete add-on on the box. "
+                + ("The TV dialog closes by itself after 60 s without deleting anything. " if waited_for_tv else "")
+                + "Check that script.safe-delete is installed and enabled.")
+    if r.get("error"):
+        return f"Not deleted: {r['error']}"
+    moves = "\n".join(f"- `{src}`" for src, _ in r.get("moves", []))
+    head = f"**{r['label']}**, {r['size']}, {r['library_entries']} library entr{'y' if r['library_entries'] == 1 else 'ies'}"
+    status = r["status"]
+    if status == "preview":
+        return (f"Would delete {head}:\n{moves}\n\nThese move to `Media/_todelete` and leave the library. "
+                "Ask the user to confirm; then call again with confirm=true, and Kodi asks once more on the TV.")
+    if status == "declined":
+        return f"Kept {head}: the deletion was declined (or timed out) on the TV. Nothing changed."
+    if status == "deleted":
+        return f"Deleted {head}: moved to `Media/_todelete` and removed from the library.\n{moves}"
+    return json.dumps(r)
+
+
+async def delete_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
+    """delete_movie / delete_episode / delete_season through script.safe-delete."""
+    use_socks5 = arguments.get("use_socks5", False)
+    confirm = bool(arguments.get("confirm", False))
+    season = arguments.get("season")
+
+    if name == "delete_movie":
+        title = arguments.get("title", "").strip()
+        movies = await kodi.get_movies(properties=["title", "year", "file"], use_socks5=use_socks5)
+        movie, found = _pick_one(movies, title, lambda m: m.title, lambda m: m.year, arguments.get("year"))
+        if not movie:
+            if not found:
+                return [TextContent(type="text", text=f"Movie '{title}' not found in the library.")]
+            names = "\n".join(f"- {m.title} ({m.year})" for m in found[:20])
+            return [TextContent(type="text", text=f"Several movies match '{title}'; give the exact title and year:\n{names}")]
+        kind, item_id, season = "movie", movie.movieid, None
+    else:
+        show_title = arguments.get("show_title", "").strip()
+        shows = await kodi.get_tv_shows(properties=["title", "year"], use_socks5=use_socks5)
+        show, found = _pick_one(shows, show_title, lambda s: s.title)
+        if not show:
+            if not found:
+                return [TextContent(type="text", text=f"TV show '{show_title}' not found in the library.")]
+            names = "\n".join(f"- {s.title} ({s.year})" for s in found[:20])
+            return [TextContent(type="text", text=f"Several shows match '{show_title}'; give the exact title:\n{names}")]
+        if name == "delete_season":
+            kind, item_id = "season", show.tvshowid
+        else:
+            episodes = await kodi.get_episodes(show.tvshowid, season, use_socks5=use_socks5)
+            ep = next((e for e in episodes if e.episode == arguments.get("episode")), None)
+            if not ep:
+                return [TextContent(type="text", text=f"{show.title} S{season:02d}E{arguments.get('episode'):02d} is not in the library.")]
+            kind, item_id, season = "episode", ep.episodeid, None
+
+    if not confirm:
+        r = await kodi.safe_delete(kind, item_id, "preview", season, use_socks5=use_socks5)
+        return [TextContent(type="text", text=_format_safe_delete(r, False))]
+    r = await kodi.safe_delete(kind, item_id, "delete", season, timeout=75, use_socks5=use_socks5)
+    return [TextContent(type="text", text=_format_safe_delete(r, True))]
+
+
 async def main():
     """Main entry point for the server."""
     async with stdio_server() as (read_stream, write_stream):
@@ -1566,7 +1704,7 @@ async def main():
             write_stream,
             InitializationOptions(
                 server_name="kodi-mcp-server",
-                server_version="1.3.0",
+                server_version="1.4.0",
                 capabilities=ServerCapabilities(
                     tools=ToolsCapability(listChanged=True)
                 )
